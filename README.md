@@ -1,4 +1,4 @@
-# Smartphone-Greenline-Removal-Hypothesis-
+# Smartphone-Greenline-Removals-
 
 Galaxy Green-Line Safe Update Helper â€” Full Repository (Copy-Ready)
 
