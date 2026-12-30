@@ -2,6 +2,12 @@
 
 Galaxy Green-Line Safe Update Helper â€” Full Repository (Copy-Ready)
 
+Before:
+<img width="1080" height="2340" alt="401" src="https://github.com/user-attachments/assets/554c4ab5-b1a5-4298-9a34-57b607d50a5f" />
+
+After:
+<img width="1080" height="1309" alt="416" src="https://github.com/user-attachments/assets/6122991f-2459-48f7-813e-6b81b2888445" />
+
 
 ## File Index
 
