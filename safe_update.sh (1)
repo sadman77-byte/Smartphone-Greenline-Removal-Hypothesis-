@@ -1,0 +1,1005 @@
+#!/usr/bin/env bash
+# Samsung Galaxy (6.7" Super AMOLED 120Hz) - নিরাপদ আপডেট প্রি-চেক, লাইভ মনিটর,
+# ব্যাকগ্রাউন্ড অটো-ওয়াচার ও সেটিংস রিস্টোর হেল্পার।
+#
+# কী করে:
+#   - আপডেটের আগে ব্যাটারি তাপমাত্রা, চার্জ, চার্জার, স্টোরেজ পরীক্ষা করে।
+#   - 60Hz, কম ব্রাইটনেস, ছোট স্ক্রিন-টাইমআউট ও AOD বন্ধ করে ডিসপ্লের চাপ/তাপ কমায়।
+#   - `daemon start` দিলে ব্যাকগ্রাউন্ডে চলে; সফটওয়্যার আপডেট অ্যাপ/নোটিফিকেশন সক্রিয়
+#     হলে নিজে থেকেই নিরাপদ প্রোফাইল প্রয়োগ করে, তাপ মনিটর করে ও সতর্ক করে।
+#   - ফোন রিবুট হয়ে আপডেট ইনস্টল শেষ হলে (boot_id বদলালে) নিজে থেকেই আগের সেটিংস ফিরিয়ে দেয়।
+#
+# গুরুত্বপূর্ণ সীমাবদ্ধতা:
+#   - রুট ছাড়া অফিসিয়াল Samsung OTA প্রসেস মডিফাই করা যায় না। রিবুট হয়ে recovery/install
+#     চলার সময় কোনো স্ক্রিপ্ট/অ্যাপ চলে না; তাই ওই সময়টা স্ক্রিপ্ট কভার করে না।
+#   - নিরাপদ সেটিংস গুলো Android settings-এ সেভ থাকে, ফলে রিবুটের পরও একই মান বজায় থাকে।
+#   - সবুজ লাইন (Green Line) মূলত হার্ডওয়্যার/তাপজনিত সমস্যা; এই স্ক্রিপ্ট ১০০% গ্যারান্টি দেয় না।
+#
+# ব্যবহার:
+#   ./safe_update.sh status                 # বর্তমান অবস্থা, ব্যাকআপ ও ডেমন তথ্য
+#   ./safe_update.sh prep                   # আপডেটের আগে চেক + নিরাপদ প্রোফাইল প্রয়োগ
+#   ./safe_update.sh monitor [সেকেন্ড]       # শুধু লাইভ তাপ মনিটর
+#   ./safe_update.sh guard [সেকেন্ড]         # ফোরগ্রাউন্ডে নিরাপদ প্রোফাইল + মনিটর
+#   ./safe_update.sh daemon start [সেকেন্ড]  # ব্যাকগ্রাউন্ড অটো-ওয়াচার চালু (autostart)
+#   ./safe_update.sh daemon stop|status|logs [লাইন]
+#   ./safe_update.sh restore                # আগের ডিসপ্লে সেটিংস ফিরিয়ে আনা
+#   ./safe_update.sh install-autostart [সেকেন্ড]  # Termux:Boot দিয়ে বুটে অটো-স্টার্ট
+#
+# কনফিগ (ঐচ্ছিক): ~/.config/safe_update.conf বা SAFE_UPDATE_CONFIG=/path/file
+#   ADB_SERIAL="..."          # একাধিক ডিভাইস থাকলে সিরিয়াল
+#   ADB_CONNECT="127.0.0.1:5555"  # ওয়্যারলেস ডিবাগিং পোর্ট/হোস্ট:পোর্ট
+#   ADB_TIMEOUT=10            # প্রতি ADB কমান্ডের টাইমআউট (সেকেন্ড)
+#   TEMP_WARN=350 TEMP_CRIT=380 TEMP_PREP_MAX=320  # দশমাংশ °C (350 = 35.0°C)
+#   MIN_BATTERY=60 MIN_FREE_MB=8000
+#   AUTO_DETECT=1 AUTO_RESTORE=1 INTERVAL=5 DETECT_INTERVAL=15 REAPPLY_SEC=60
+#   STATUS_LOG_SEC=60 BOOT_SETTLE_SEC=8 OFFLINE_LOG_SEC=60 WAIT_BOOT_SEC=180 POST_UPDATE_COOLDOWN=300
+#   NOTIFY=1 NOTIFY_CMD=""     # NOTIFY_CMD এ NOTIFY_TITLE/NOTIFY_BODY env পায়
+#   UPDATE_PATTERN='wssyncmldm|software.?update|system.?update|firmware.?update|downloading update|\bota\b|fota'
+#   ADB_BIN=adb
+
+set -u
+
+SELF="${BASH_SOURCE[0]:-$0}"
+case "$SELF" in
+  /*) ;;
+  *) SELF="$(cd "$(dirname "$SELF")" >/dev/null 2>&1 && pwd)/$(basename "$SELF")" ;;
+esac
+
+CONFIG_FILE="${SAFE_UPDATE_CONFIG:-$HOME/.config/safe_update.conf}"
+if [ -f "$CONFIG_FILE" ]; then
+  # shellcheck disable=SC1090
+  . "$CONFIG_FILE"
+fi
+
+ACTION="${1:-status}"
+INTERVAL="${INTERVAL:-5}"
+
+ADB_BIN="${ADB_BIN:-adb}"
+ADB_SERIAL="${ADB_SERIAL:-}"
+ADB_CONNECT="${ADB_CONNECT:-}"
+ADB_TIMEOUT="${ADB_TIMEOUT:-10}"
+
+TEMP_WARN="${TEMP_WARN:-350}"
+TEMP_CRIT="${TEMP_CRIT:-380}"
+TEMP_PREP_MAX="${TEMP_PREP_MAX:-320}"
+MIN_BATTERY="${MIN_BATTERY:-60}"
+MIN_FREE_MB="${MIN_FREE_MB:-8000}"
+
+AUTO_DETECT="${AUTO_DETECT:-1}"
+AUTO_RESTORE="${AUTO_RESTORE:-1}"
+DETECT_INTERVAL="${DETECT_INTERVAL:-15}"
+REAPPLY_SEC="${REAPPLY_SEC:-60}"
+STATUS_LOG_SEC="${STATUS_LOG_SEC:-60}"
+BOOT_SETTLE_SEC="${BOOT_SETTLE_SEC:-8}"
+OFFLINE_LOG_SEC="${OFFLINE_LOG_SEC:-60}"
+POST_UPDATE_COOLDOWN="${POST_UPDATE_COOLDOWN:-300}"
+WAIT_BOOT_SEC="${WAIT_BOOT_SEC:-180}"
+NOTIFY="${NOTIFY:-1}"
+NOTIFY_CMD="${NOTIFY_CMD:-}"
+UPDATE_PATTERN="${UPDATE_PATTERN:-wssyncmldm|software.?update|system.?update|firmware.?update|downloading update|(^|[^a-z])ota([^a-z]|$)|fota}"
+LOG_MAX_BYTES="${LOG_MAX_BYTES:-524288}"
+
+STATE_DIR="${SAFE_UPDATE_STATE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/safe_update}"
+BACKUP_FILE="${SAFE_UPDATE_BACKUP_FILE:-$HOME/.safe_update_backup}"
+META_FILE="$STATE_DIR/meta"
+GUARD_FLAG="$STATE_DIR/guard.active"
+PID_FILE="$STATE_DIR/daemon.pid"
+LOG_FILE="$STATE_DIR/safe_update.log"
+
+QUIET_APPLY=0
+DAEMON_MODE=0
+RUNNING=1
+SLEEP_PID=""
+PROFILE_CHANGED=0
+
+ENTRIES=(
+  "secure:refresh_rate_mode"
+  "system:min_refresh_rate"
+  "system:peak_refresh_rate"
+  "system:screen_brightness_mode"
+  "system:screen_brightness"
+  "system:screen_off_timeout"
+  "secure:doze_always_on"
+)
+
+PROFILE_ENTRIES=(
+  "secure:refresh_rate_mode=0"
+  "system:min_refresh_rate=60.0"
+  "system:peak_refresh_rate=60.0"
+  "system:screen_brightness_mode=0"
+  "system:screen_brightness=40"
+  "system:screen_off_timeout=30000"
+  "secure:doze_always_on=0"
+)
+
+# ---------- মৌলিক ইউটিলিটি ----------
+
+is_uint() {
+  case "${1:-}" in
+    ''|*[!0-9]*) return 1 ;;
+    *) return 0 ;;
+  esac
+}
+
+format_temp() {
+  local raw="${1:-}"
+  if is_uint "$raw"; then
+    printf '%d.%d°C' "$((raw / 10))" "$((raw % 10))"
+  else
+    printf 'অজানা'
+  fi
+}
+
+ensure_state_dir() {
+  mkdir -p "$STATE_DIR" 2>/dev/null || true
+}
+
+rotate_log() {
+  [ -f "$LOG_FILE" ] || return 0
+  local size
+  size="$(wc -c < "$LOG_FILE" 2>/dev/null | tr -d '[:space:]')"
+  is_uint "${size:-}" || return 0
+  if [ "$size" -ge "$LOG_MAX_BYTES" ]; then
+    mv -f "$LOG_FILE" "$LOG_FILE.1" 2>/dev/null || true
+  fi
+}
+
+# ইন্টারঅ্যাকটিভ আউটপুট
+say() {
+  printf '%s\n' "$*"
+}
+
+# ডেমন মোডে টাইমস্ট্যাম্পসহ লগে, নাহলে টার্মিনালে
+out() {
+  if [ "${DAEMON_MODE:-0}" -eq 1 ]; then
+    dlog "$@"
+  else
+    say "$@"
+  fi
+}
+
+# টাইমস্ট্যাম্পসহ আউটপুট; ডেমন মোডে লগ ফাইলে লেখে
+dlog() {
+  local line
+  line="[$(date '+%H:%M:%S')] $*"
+  if [ "$DAEMON_MODE" -eq 1 ]; then
+    ensure_state_dir
+    rotate_log
+    printf '%s %s\n' "$(date '+%Y-%m-%d')" "$line" >> "$LOG_FILE" 2>/dev/null || true
+  else
+    printf '%s\n' "$line"
+  fi
+}
+
+interruptible_sleep() {
+  local secs="${1:-0}"
+  is_uint "$secs" || secs=1
+  [ "$secs" -gt 0 ] || return 0
+  sleep "$secs" &
+  SLEEP_PID=$!
+  wait "$SLEEP_PID" 2>/dev/null || true
+  SLEEP_PID=""
+}
+
+on_signal() {
+  RUNNING=0
+  if [ -n "${SLEEP_PID:-}" ]; then
+    kill "$SLEEP_PID" 2>/dev/null || true
+  fi
+}
+
+meta_get() {
+  [ -f "$META_FILE" ] || return 0
+  awk -F= -v k="$1" '$1==k { sub(/^[^=]*=/, ""); print; exit }' "$META_FILE" 2>/dev/null
+}
+
+write_meta() {
+  ensure_state_dir
+  local tmp="$META_FILE.tmp.$$"
+  {
+    printf 'boot_id=%s\n' "$1"
+    printf 'build_id=%s\n' "$2"
+    printf 'security_patch=%s\n' "$3"
+    printf 'backup_time=%s\n' "$(date '+%Y-%m-%d %H:%M:%S')"
+  } > "$tmp" 2>/dev/null && mv -f "$tmp" "$META_FILE" 2>/dev/null || true
+}
+
+# ---------- ADB লেয়ার ----------
+
+adb_cli() {
+  if command -v timeout >/dev/null 2>&1; then
+    if [ -n "$ADB_SERIAL" ]; then
+      timeout "$ADB_TIMEOUT" "$ADB_BIN" -s "$ADB_SERIAL" "$@"
+    else
+      timeout "$ADB_TIMEOUT" "$ADB_BIN" "$@"
+    fi
+  else
+    if [ -n "$ADB_SERIAL" ]; then
+      "$ADB_BIN" -s "$ADB_SERIAL" "$@"
+    else
+      "$ADB_BIN" "$@"
+    fi
+  fi
+}
+
+adb_shell() {
+  adb_cli shell "$@" 2>/dev/null | tr -d '\r'
+}
+
+adb_try_connect() {
+  [ -n "$ADB_CONNECT" ] || return 0
+  local target
+  for target in $ADB_CONNECT; do
+    adb_cli connect "$target" >/dev/null 2>&1 || true
+  done
+}
+
+adb_is_online() {
+  [ "$(adb_cli get-state 2>/dev/null | tr -d '\r')" = "device" ]
+}
+
+require_adb() {
+  if ! command -v "$ADB_BIN" >/dev/null 2>&1; then
+    say "ত্রুটি: '$ADB_BIN' পাওয়া যায়নি। কম্পিউটারে Platform Tools (adb) ইনস্টল করুন, অথবা Termux-এ 'pkg install android-tools' চালান।"
+    exit 1
+  fi
+  if ! adb_is_online; then
+    adb_try_connect
+  fi
+  if ! adb_is_online; then
+    say "ত্রুটি: কোনো Android ডিভাইস ADB-তে সংযুক্ত নেই (get-state != device)।"
+    say "USB debugging / Wireless debugging চালু করুন"
+    if [ -n "$ADB_CONNECT" ]; then
+      say "অথবা ADB_CONNECT (${ADB_CONNECT}) ঠিক আছে কিনা যাচাই করুন।"
+    fi
+    exit 1
+  fi
+}
+
+read_battery() {
+  local bat_out
+  bat_out="$(adb_shell dumpsys battery)"
+  BAT_LEVEL="$(printf '%s\n' "$bat_out" | awk -F': ' '/^[[:space:]]*level:/{print $2; exit}')"
+  BAT_TEMP_RAW="$(printf '%s\n' "$bat_out" | awk -F': ' '/^[[:space:]]*temperature:/{print $2; exit}')"
+  BAT_CHARGING="$(printf '%s\n' "$bat_out" | awk -F': ' '/(AC|USB|Wireless) powered:/{if ($2=="true") p=1} END{print p+0}')"
+  BAT_STATUS_RAW="$(printf '%s\n' "$bat_out" | awk -F': ' '/^[[:space:]]*status:/{print $2; exit}')"
+}
+
+battery_status_text() {
+  case "${BAT_STATUS_RAW:-}" in
+    2) printf 'চার্জিং' ;;
+    3) printf 'ডিসচার্জিং' ;;
+    4) printf 'চার্জ হয়নি' ;;
+    5) printf 'সম্পূর্ণ চার্জ' ;;
+    *) printf 'অজানা' ;;
+  esac
+}
+
+get_boot_id() {
+  local b
+  b="$(adb_shell cat /proc/sys/kernel/random/boot_id 2>/dev/null)"
+  if [ -z "$b" ]; then
+    b="$(adb_shell getprop ro.runtime.firstboot)"
+  fi
+  printf '%s' "$b"
+}
+
+get_build_id() {
+  adb_shell getprop ro.build.display.id
+}
+
+get_security_patch() {
+  adb_shell getprop ro.build.version.security_patch
+}
+
+boot_completed() {
+  [ "$(adb_shell getprop sys.boot_completed)" = "1" ]
+}
+
+get_setting() {
+  adb_shell settings get "$1" "$2"
+}
+
+set_setting_safe() {
+  local ns="$1" key="$2" val="$3"
+  if ! adb_cli shell settings put "$ns" "$key" "$val" >/dev/null 2>&1; then
+    [ "$QUIET_APPLY" -eq 1 ] || out "  [স্কিপ] $ns:$key সেট করা যায়নি (এই One UI ভার্সনে সাপোর্ট নাও করতে পারে)"
+    return 1
+  fi
+  local got
+  got="$(get_setting "$ns" "$key")"
+  if [ "$got" = "$val" ]; then
+    [ "$QUIET_APPLY" -eq 1 ] || out "  [ঠিক] $ns:$key -> $val"
+    return 0
+  fi
+  [ "$QUIET_APPLY" -eq 1 ] || out "  [সতর্কতা] $ns:$key -> $val (পড়া গেল: ${got:-ফাঁকা})"
+  return 1
+}
+
+reset_setting_safe() {
+  local ns="$1" key="$2"
+  if ! adb_cli shell settings delete "$ns" "$key" >/dev/null 2>&1; then
+    out "  [স্কিপ] $ns:$key রিসেট করা যায়নি"
+    return 1
+  fi
+  local got
+  got="$(get_setting "$ns" "$key")"
+  if [ -z "$got" ] || [ "$got" = "null" ]; then
+    out "  [রিসেট] $ns:$key"
+    return 0
+  fi
+  out "  [সতর্কতা] $ns:$key রিসেটের পরও আছে: $got"
+  return 1
+}
+
+# ---------- ব্যাকআপ / প্রোফাইল / রিস্টোর ----------
+
+backup_settings_if_needed() {
+  local quiet="${1:-0}"
+  if [ -f "$BACKUP_FILE" ]; then
+    if [ ! -f "$META_FILE" ]; then
+      write_meta "$(get_boot_id)" "$(get_build_id)" "$(get_security_patch)"
+    fi
+    [ "$quiet" -eq 1 ] || out "[তথ্য] আগের সেটিংস ব্যাকআপ আছে: $BACKUP_FILE"
+    return 0
+  fi
+
+  ensure_state_dir
+  local tmp="$BACKUP_FILE.tmp.$$" entry ns key val
+  : > "$tmp" 2>/dev/null || {
+    out "ত্রুটি: ব্যাকআপ ফাইল তৈরি করা যাচ্ছে না: $BACKUP_FILE"
+    return 1
+  }
+  for entry in "${ENTRIES[@]}"; do
+    ns="${entry%%:*}"
+    key="${entry#*:}"
+    val="$(get_setting "$ns" "$key")"
+    [ -z "$val" ] && val="null"
+    printf '%s:%s=%s\n' "$ns" "$key" "$val" >> "$tmp"
+  done
+  mv -f "$tmp" "$BACKUP_FILE"
+  write_meta "$(get_boot_id)" "$(get_build_id)" "$(get_security_patch)"
+  [ "$quiet" -eq 1 ] || out "[তথ্য] আগের সেটিংস ব্যাকআপ নেওয়া হয়েছে: $BACKUP_FILE"
+  return 0
+}
+
+# ব্যবহার: apply_profile [quiet]
+apply_profile() {
+  local quiet="${1:-0}"
+  backup_settings_if_needed "$quiet" || return 1
+  QUIET_APPLY="$quiet"
+  PROFILE_CHANGED=0
+
+  [ "$quiet" -eq 1 ] || out "--- ডিসপ্লের চাপ ও তাপ কমানো হচ্ছে ---"
+
+  local entry target ns key val cur
+  for entry in "${PROFILE_ENTRIES[@]}"; do
+    target="${entry%%=*}"
+    val="${entry#*=}"
+    ns="${target%%:*}"
+    key="${target#*:}"
+    if [ "$quiet" -eq 1 ]; then
+      cur="$(get_setting "$ns" "$key")"
+      [ "$cur" = "$val" ] && continue
+      if set_setting_safe "$ns" "$key" "$val"; then
+        PROFILE_CHANGED=1
+      fi
+    else
+      set_setting_safe "$ns" "$key" "$val" || true
+    fi
+  done
+
+  QUIET_APPLY=0
+  ensure_state_dir
+  printf '%s\n' "$(date +%s)" > "$GUARD_FLAG" 2>/dev/null || true
+
+  if [ "$quiet" -eq 1 ]; then
+    if [ "$PROFILE_CHANGED" -eq 1 ]; then
+      dlog "নিরাপদ প্রোফাইল পুনরায় প্রয়োগ করা হয়েছে (সিস্টেম সেটিংস রিসেট করেছিল)।"
+    fi
+  fi
+  return 0
+}
+
+restore_settings_internal() {
+  if [ ! -f "$BACKUP_FILE" ]; then
+    rm -f "$GUARD_FLAG" 2>/dev/null || true
+    out "কোনো ব্যাকআপ ফাইল ($BACKUP_FILE) নেই; ফেরানোর কিছু নেই।"
+    return 0
+  fi
+
+  out "--- আগের ডিসপ্লে ও ব্রাইটনেস সেটিংস ফিরিয়ে আনা হচ্ছে ---"
+  local failures=0 target val ns key old_build new_build
+  while IFS='=' read -r target val || [ -n "${target:-}" ]; do
+    [ -z "$target" ] && continue
+    ns="${target%%:*}"
+    key="${target#*:}"
+    if [ "$val" = "null" ] || [ -z "$val" ]; then
+      reset_setting_safe "$ns" "$key" || failures=$((failures + 1))
+    else
+      set_setting_safe "$ns" "$key" "$val" || failures=$((failures + 1))
+    fi
+  done < "$BACKUP_FILE"
+
+  if [ "$failures" -gt 0 ]; then
+    out "[সতর্কতা] $failuresটি সেটিংস ফেরানো যায়নি; ব্যাকআপ রাখা হলো: $BACKUP_FILE"
+    return 1
+  fi
+
+  old_build="$(meta_get build_id)"
+  new_build="$(get_build_id)"
+  rm -f "$BACKUP_FILE" "$META_FILE" "$GUARD_FLAG" 2>/dev/null || true
+  out "[সম্পন্ন] আগের সেটিংস ফিরিয়ে আনা হয়েছে।"
+  if [ -n "$old_build" ] && [ -n "$new_build" ] && [ "$old_build" != "$new_build" ]; then
+    out "[তথ্য] সফটওয়্যার আপডেট হয়েছে বলে মনে হচ্ছে: $old_build -> $new_build"
+  fi
+  return 0
+}
+
+boot_changed() {
+  [ -f "$META_FILE" ] || return 1
+  local old_boot cur_boot
+  old_boot="$(meta_get boot_id)"
+  [ -n "$old_boot" ] || return 1
+  cur_boot="$(get_boot_id)"
+  [ -n "$cur_boot" ] && [ "$old_boot" != "$cur_boot" ]
+}
+
+# ---------- আপডেট শনাক্তকরণ ও নোটিফিকেশন ----------
+
+update_is_active() {
+  [ "$AUTO_DETECT" -eq 1 ] || return 1
+  local snap
+  snap="$(adb_shell "(dumpsys window 2>/dev/null | grep -i -E 'mCurrentFocus|mFocusedApp'; dumpsys notification --noredact 2>/dev/null | grep -i -E 'pkg=|android.title=|android.text=' | head -n 150) | head -n 200")"
+  [ -n "$snap" ] || return 1
+  printf '%s\n' "$snap" | grep -E -q -i "$UPDATE_PATTERN"
+}
+
+notify_user() {
+  local title="$1" body="$2"
+  [ "$NOTIFY" -eq 1 ] || return 0
+  if [ -n "$NOTIFY_CMD" ]; then
+    NOTIFY_TITLE="$title" NOTIFY_BODY="$body" sh -c "$NOTIFY_CMD" >/dev/null 2>&1 || true
+  elif command -v termux-notification >/dev/null 2>&1; then
+    termux-notification --id safe_update --title "$title" --content "$body" --priority high >/dev/null 2>&1 || true
+  else
+    adb_cli shell cmd notification post -t "$title" safe_update "$body" >/dev/null 2>&1 || true
+  fi
+}
+
+# ---------- স্ট্যাটাস ও সতর্কতা ----------
+
+print_status() {
+  local storage_info device_info
+  read_battery
+  storage_info="$(adb_shell df -h /data | tail -n 1)"
+  device_info="$(adb_shell getprop ro.product.model) / Android $(adb_shell getprop ro.build.version.release) / $(adb_shell getprop ro.build.display.id)"
+
+  say "=== ডিভাইস স্ট্যাটাস ==="
+  say "ডিভাইস        : ${device_info:-অজানা}"
+  say "ব্যাটারি চার্জ : ${BAT_LEVEL:-অজানা}% ($(battery_status_text))"
+  say "তাপমাত্রা     : $(format_temp "$BAT_TEMP_RAW")"
+  say "চার্জিং অবস্থা : $([ "${BAT_CHARGING:-0}" -eq 1 ] && echo 'সংযুক্ত (আপডেটের সময় খুলে নিন)' || echo 'খোলা (ভালো)')"
+  say "স্টোরেজ (/data): ${storage_info:-অজানা}"
+  say "--- বর্তমান ডিসপ্লে সেটিংস ---"
+  local entry ns key val
+  for entry in "${ENTRIES[@]}"; do
+    ns="${entry%%:*}"
+    key="${entry#*:}"
+    val="$(get_setting "$ns" "$key")"
+    say "  $ns:$key = ${val:-null}"
+  done
+
+  if [ -f "$BACKUP_FILE" ]; then
+    say "--- ব্যাকআপ ---"
+    say "ব্যাকআপ আছে    : $BACKUP_FILE"
+    if [ -f "$META_FILE" ]; then
+      say "ব্যাকআপ সময়   : $(meta_get backup_time)"
+      say "আগের বিল্ড    : $(meta_get build_id) ($(meta_get security_patch))"
+    fi
+    if boot_changed; then
+      say "[সতর্কতা] ডিভাইস রিবুট হয়েছে; আগের সেটিংস ফেরাতে './safe_update.sh restore' চালান (অথবা daemon চালু থাকলে নিজেই ফিরিয়ে দেবে)।"
+    fi
+  fi
+
+  if [ -f "$GUARD_FLAG" ]; then
+    say "নিরাপদ প্রোফাইল: সক্রিয় (আপডেট/গার্ড চলছে)"
+  else
+    say "নিরাপদ প্রোফাইল: নিষ্ক্রিয়"
+  fi
+
+  local dpid
+  dpid="$(daemon_pid)"
+  if [ -n "$dpid" ]; then
+    say "ব্যাকগ্রাউন্ড ডেমন: চলছে (PID $dpid)"
+  else
+    say "ব্যাকগ্রাউন্ড ডেমন: বন্ধ"
+  fi
+}
+
+print_prep_warnings() {
+  local warn=0 free_mb
+
+  if is_uint "$BAT_TEMP_RAW" && [ "$BAT_TEMP_RAW" -gt "$TEMP_PREP_MAX" ]; then
+    say "[সতর্কতা] তাপমাত্রা $(format_temp "$TEMP_PREP_MAX")-এর বেশি ($(format_temp "$BAT_TEMP_RAW"))। ফোন ঠান্ডা হওয়া পর্যন্ত আপডেট শুরু করবেন না।"
+    warn=1
+  fi
+  if is_uint "$BAT_LEVEL" && [ "$BAT_LEVEL" -lt "$MIN_BATTERY" ]; then
+    say "[সতর্কতা] চার্জ ${MIN_BATTERY}%-এর কম (${BAT_LEVEL}%)। ৬০–৮০%-এ চার্জ করে তারপর চার্জার খুলে আপডেট দিন।"
+    warn=1
+  fi
+  if [ "${BAT_CHARGING:-0}" -eq 1 ]; then
+    say "[সতর্কতা] চার্জার লাগানো অবস্থায় আপডেট দেবেন না (অতিরিক্ত তাপ তৈরি হয়)।"
+    warn=1
+  fi
+
+  free_mb="$(adb_shell df -k /data | awk 'NR==2 {print int($4/1024)}')"
+  if is_uint "${free_mb:-}" && [ "$free_mb" -lt "$MIN_FREE_MB" ]; then
+    say "[সতর্কতা] /data-তে খালি জায়গা কম (~${free_mb}MB)। আপডেটের জন্য কমপক্ষে ${MIN_FREE_MB}MB খালি রাখুন।"
+    warn=1
+  fi
+
+  return "$warn"
+}
+
+# ---------- ডেমন ব্যবস্থাপনা ----------
+
+daemon_pid() {
+  [ -f "$PID_FILE" ] || return 0
+  local pid
+  pid="$(tr -d '[:space:]' < "$PID_FILE" 2>/dev/null || true)"
+  is_uint "$pid" || return 0
+  kill -0 "$pid" 2>/dev/null || return 0
+  if [ -r "/proc/$pid/cmdline" ]; then
+    tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null | grep -q 'safe_update' || return 0
+  fi
+  printf '%s' "$pid"
+}
+
+daemon_is_running() {
+  [ -n "$(daemon_pid)" ]
+}
+
+stop_daemon() {
+  local pid
+  pid="$(daemon_pid)"
+  if [ -z "$pid" ]; then
+    rm -f "$PID_FILE" 2>/dev/null || true
+    say "ব্যাকগ্রাউন্ড ডেমন চলছে না।"
+    return 0
+  fi
+  kill -TERM "$pid" 2>/dev/null || true
+  local i=0
+  while [ "$i" -lt 30 ] && kill -0 "$pid" 2>/dev/null; do
+    sleep 0.1
+    i=$((i + 1))
+  done
+  if kill -0 "$pid" 2>/dev/null; then
+    kill -KILL "$pid" 2>/dev/null || true
+  fi
+  rm -f "$PID_FILE" 2>/dev/null || true
+  say "ব্যাকগ্রাউন্ড ডেমন বন্ধ করা হয়েছে (PID $pid)। ডিসপ্লে সেটিংস আগের অবস্থায় ফেরাতে './safe_update.sh restore' চালান।"
+}
+
+start_daemon() {
+  local interval="$1"
+  if ! is_uint "$interval" || [ "$interval" -lt 1 ]; then
+    say "ত্রুটি: ইন্টারভ্যাল ১ বা তার বেশি পূর্ণসংখ্যা হতে হবে।"
+    exit 1
+  fi
+  if ! command -v "$ADB_BIN" >/dev/null 2>&1; then
+    say "ত্রুটি: '$ADB_BIN' পাওয়া যায়নি। আগে adb ইনস্টল করুন।"
+    exit 1
+  fi
+  local pid
+  pid="$(daemon_pid)"
+  if [ -n "$pid" ]; then
+    say "ব্যাকগ্রাউন্ড ডেমন আগে থেকেই চলছে (PID $pid)। নতুন করে চালানোর দরকার নেই।"
+    say "লগ দেখতে: ./safe_update.sh daemon logs"
+    return 0
+  fi
+
+  ensure_state_dir
+  rm -f "$PID_FILE" 2>/dev/null || true
+  if command -v setsid >/dev/null 2>&1; then
+    setsid "${BASH:-bash}" "$SELF" daemon run "$interval" >> "$LOG_FILE" 2>&1 < /dev/null &
+  else
+    nohup "${BASH:-bash}" "$SELF" daemon run "$interval" >> "$LOG_FILE" 2>&1 < /dev/null &
+  fi
+
+  local i=0
+  while [ "$i" -lt 20 ]; do
+    sleep 0.1
+    pid="$(daemon_pid)"
+    [ -n "$pid" ] && break
+    i=$((i + 1))
+  done
+  if [ -n "$pid" ]; then
+    say "ব্যাকগ্রাউন্ড অটো-ওয়াচার চালু হয়েছে (PID $pid, ইন্টারভ্যাল ${interval}s)।"
+    say "লগ: $LOG_FILE"
+    say "থামাতে: ./safe_update.sh daemon stop"
+  else
+    say "ত্রুটি: ডেমন চালু হতে পারেনি। লগ দেখুন: $LOG_FILE"
+    exit 1
+  fi
+}
+
+wait_for_boot_completed() {
+  local waited=0 step=2
+  while [ "$RUNNING" -eq 1 ] && [ "$waited" -lt "$WAIT_BOOT_SEC" ]; do
+    if adb_is_online && boot_completed; then
+      return 0
+    fi
+    interruptible_sleep "$step"
+    waited=$((waited + step))
+  done
+  adb_is_online && boot_completed
+}
+
+# ---------- মূল লুপ (guard ও daemon উভয়ের জন্য) ----------
+# ব্যবহার: run_loop <daemon|guard> <interval> <force_apply:0|1>
+run_loop() {
+  local mode="$1" interval="$2" force_apply="${3:-0}"
+  if ! is_uint "$interval" || [ "$interval" -lt 1 ]; then
+    say "ত্রুটি: মনিটর ইন্টারভ্যাল ১ বা তার বেশি পূর্ণসংখ্যা হতে হবে।"
+    exit 1
+  fi
+
+  RUNNING=1
+  trap on_signal INT TERM
+
+  if [ "$mode" = "daemon" ]; then
+    DAEMON_MODE=1
+    ensure_state_dir
+    printf '%s\n' "$$" > "$PID_FILE" 2>/dev/null || true
+    dlog "ব্যাকগ্রাউন্ড অটো-ওয়াচার চালু (PID $$, ইন্টারভ্যাল ${interval}s, auto-detect=${AUTO_DETECT}, auto-restore=${AUTO_RESTORE})"
+  else
+    DAEMON_MODE=0
+    say "নিরাপদ আপডেট গার্ড চালু হয়েছে (প্রতি ${interval}s চেক; বন্ধ করতে Ctrl+C)।"
+    say "ফোন রিবুট করে আপডেট ইনস্টল শেষ হলে ADB ফিরে এলেই আগের সেটিংস নিজে থেকে ফেরানো হবে।"
+  fi
+
+  if [ "$force_apply" -eq 1 ]; then
+    apply_profile 0
+  fi
+
+  local now last_detect=0 last_apply=0 last_status=0 last_offline=0
+  local connected=0 last_state="" state_tag temp_txt warn_alert=0 crit_alert=0
+  local suppress_detect_until=0
+
+  if [ "$mode" = "daemon" ]; then
+    dlog "প্রস্তুত: আপডেট শনাক্ত হলে নিরাপদ প্রোফাইল স্বয়ংক্রিয়ভাবে প্রয়োগ হবে।"
+  fi
+
+  while [ "$RUNNING" -eq 1 ]; do
+    if ! adb_is_online; then
+      adb_try_connect
+      if ! adb_is_online; then
+        now="$(date +%s)"
+        if [ "$connected" -eq 1 ] || [ $((now - last_offline)) -ge "$OFFLINE_LOG_SEC" ]; then
+          dlog "ADB সংযোগ নেই/বিচ্ছিন্ন — অপেক্ষা করছি (ফোন রিবুট/আপডেট ইনস্টল চলতে পারে)..."
+          last_offline="$now"
+          connected=0
+        fi
+        interruptible_sleep "$interval"
+        continue
+      fi
+    fi
+    connected=1
+
+    # রিবুট/আপডেট শেষ হয়েছে কি না
+    if [ -f "$BACKUP_FILE" ] && boot_changed; then
+      dlog "ডিভাইস রিবুট হয়েছে শনাক্ত (boot_id বদলেছে); বুট সম্পূর্ণ হওয়ার অপেক্ষা..."
+      wait_for_boot_completed || true
+      interruptible_sleep "$BOOT_SETTLE_SEC"
+      dlog "নতুন সেশন: বিল্ড $(get_build_id), প্যাচ $(get_security_patch)"
+      if [ "$AUTO_RESTORE" -eq 1 ]; then
+        if restore_settings_internal; then
+          dlog "আপডেট/রিবুটের পর আগের সেটিংস স্বয়ংক্রিয়ভাবে ফেরানো হয়েছে।"
+          notify_user "Safe Update" "আপডেট শেষ; আগের ডিসপ্লে সেটিংস ফেরানো হয়েছে।"
+          last_apply=0
+          suppress_detect_until=$(( $(date +%s) + POST_UPDATE_COOLDOWN ))
+          last_detect="$suppress_detect_until"
+          if [ "$mode" = "guard" ]; then
+            RUNNING=0
+            break
+          fi
+          dlog "আবার আর্মড অবস্থায় আছি; পরবর্তী আপডেট শনাক্ত হলে আবার কাজ করবে।"
+        else
+          dlog "সতর্কতা: কিছু সেটিংস ফেরানো যায়নি; ব্যাকআপ রাখা হয়েছে।"
+        fi
+      fi
+    fi
+
+    read_battery
+    now="$(date +%s)"
+
+    # আপডেট অ্যাপ/নোটিফিকেশন শনাক্ত হলে নিজে থেকে প্রোফাইল প্রয়োগ (ডেমন/আর্মড মোড)
+    if [ ! -f "$GUARD_FLAG" ] && [ "$AUTO_DETECT" -eq 1 ] && [ "$now" -ge "$suppress_detect_until" ]; then
+      if [ $((now - last_detect)) -ge "$DETECT_INTERVAL" ]; then
+        last_detect="$now"
+        if update_is_active; then
+          dlog "সফটওয়্যার আপডেট সক্রিয় শনাক্ত হয়েছে — নিরাপদ প্রোফাইল স্বয়ংক্রিয়ভাবে প্রয়োগ করা হচ্ছে।"
+          apply_profile 0
+          last_apply="$now"
+          notify_user "Safe Update" "সফটওয়্যার আপডেট শনাক্ত: 60Hz, কম ব্রাইটনেস ও তাপ মনিটর চালু হলো।"
+        fi
+      fi
+    fi
+
+    # প্রোফাইল চালু থাকলে মাঝে মাঝে আবার প্রয়োগ (সিস্টেম রিসেট করলে)
+    if [ -f "$GUARD_FLAG" ] && [ -f "$BACKUP_FILE" ] && [ $((now - last_apply)) -ge "$REAPPLY_SEC" ]; then
+      apply_profile 1
+      last_apply="$now"
+    fi
+
+    # তাপ/চার্জ স্ট্যাটাস
+    temp_txt="$(format_temp "$BAT_TEMP_RAW")"
+    state_tag="নিরাপদ"
+    if is_uint "$BAT_TEMP_RAW"; then
+      if [ "$BAT_TEMP_RAW" -ge "$TEMP_CRIT" ]; then
+        state_tag="ক্রিটিক্যাল"
+      elif [ "$BAT_TEMP_RAW" -ge "$TEMP_WARN" ]; then
+        state_tag="সতর্কতা"
+      fi
+    fi
+    local chg_txt
+    chg_txt="$([ "${BAT_CHARGING:-0}" -eq 1 ] && echo 'চার্জার সংযুক্ত!' || echo 'চার্জার খোলা')"
+
+    if [ "$mode" = "guard" ]; then
+      say "[$(date '+%H:%M:%S')] তাপ: $temp_txt | চার্জ: ${BAT_LEVEL:-?}% | $chg_txt | $state_tag"
+    else
+      local should_log=0
+      if [ "$state_tag" != "$last_state" ] || [ $((now - last_status)) -ge "$STATUS_LOG_SEC" ]; then
+        should_log=1
+      fi
+      if [ "$should_log" -eq 1 ]; then
+        dlog "তাপ: $temp_txt | চার্জ: ${BAT_LEVEL:-?}% | $chg_txt | $state_tag"
+        last_status="$now"
+      fi
+    fi
+
+    # অ্যালার্ট (সতর্কতা/ক্রিটিক্যাল সীমা অতিক্রম করলে)
+    if [ "$state_tag" = "ক্রিটিক্যাল" ] && [ "$crit_alert" -eq 0 ]; then
+      crit_alert=1
+      warn_alert=1
+      dlog "ক্রিটিক্যাল! ডাউনলোড/আপডেট থামিয়ে ফোন ঠান্ডা করুন ($temp_txt >= $(format_temp "$TEMP_CRIT"))"
+      notify_user "Safe Update: ক্রিটিক্যাল তাপ" "তাপ $temp_txt — আপডেট থামিয়ে ফোন ঠান্ডা করুন!"
+    elif [ "$state_tag" = "সতর্কতা" ] && [ "$warn_alert" -eq 0 ]; then
+      warn_alert=1
+      dlog "সতর্কতা! তাপ বাড়ছে ($temp_txt >= $(format_temp "$TEMP_WARN")); আপডেট বিরতি দিয়ে ঠান্ডা করুন।"
+      notify_user "Safe Update: তাপ সতর্কতা" "তাপ $temp_txt — আপডেট বিরতি দিয়ে ফোন ঠান্ডা করুন।"
+    elif [ "$state_tag" = "নিরাপদ" ]; then
+      warn_alert=0
+      crit_alert=0
+    fi
+    last_state="$state_tag"
+
+    if [ "$mode" = "guard" ] && [ "${BAT_CHARGING:-0}" -eq 1 ] && [ $((now - last_offline)) -ge "$OFFLINE_LOG_SEC" ]; then
+      last_offline="$now"
+      say "পরামর্শ: চার্জার খুলে ফেলুন, কেস খুলুন ও ফোন ঠান্ডা জায়গায় রাখুন।"
+    fi
+
+    interruptible_sleep "$interval"
+  done
+
+  if [ "$mode" = "daemon" ]; then
+    if [ "$(tr -d '[:space:]' < "$PID_FILE" 2>/dev/null || true)" = "$$" ]; then
+      rm -f "$PID_FILE" 2>/dev/null || true
+    fi
+    dlog "ডেমন বন্ধ হয়েছে।"
+  else
+    if [ -f "$BACKUP_FILE" ]; then
+      say "গার্ড বন্ধ হয়েছে। সেটিংস ফেরাতে './safe_update.sh restore' চালান।"
+    else
+      say "গার্ড বন্ধ হয়েছে; ডিসপ্লে সেটিংস আগের অবস্থায় আছে।"
+    fi
+  fi
+}
+
+# ---------- Termux:Boot অটো-স্টার্ট ----------
+
+install_autostart() {
+  local interval="${1:-5}"
+  local boot_dir="$HOME/.termux/boot"
+  if [ ! -d "$HOME/.termux" ] && [ -z "${TERMUX_VERSION:-}" ]; then
+    say "এই পরিবেশ Termux নয়। Termux অ্যাপে চালালে ~/.termux/boot/ স্ক্রিপ্ট বানিয়ে দেওয়া যাবে।"
+    say "Termux:Boot ইনস্টল করে একবার খুলে, এই স্ক্রিপ্ট Termux-এর ভেতর থেকে চালান।"
+    return 1
+  fi
+  mkdir -p "$boot_dir" || {
+    say "ত্রুটি: $boot_dir তৈরি করা যায়নি।"
+    return 1
+  }
+  local target="$boot_dir/safe_update.sh"
+  {
+    printf '#!/data/data/com.termux/files/usr/bin/sh\n'
+    printf '# Termux:Boot — বুট হলে নিরাপদ আপডেট ওয়াচার চালু করবে\n'
+    printf 'termux-wake-lock 2>/dev/null || true\n'
+    printf 'exec %q daemon start %s >> %q 2>&1\n' "$SELF" "$interval" "$LOG_FILE"
+  } > "$target"
+  chmod +x "$target"
+  say "বুট অটো-স্টার্ট তৈরি হয়েছে: $target"
+  say "Termux:Boot অ্যাপ একবার খুলে রাখুন এবং Android Settings-এ Termux-এর ব্যাটারি অপটিমাইজেশন বন্ধ রাখুন।"
+}
+
+# ---------- কমান্ড ডিসপ্যাচ ----------
+
+case "$ACTION" in
+  status)
+    require_adb
+    print_status
+    ;;
+
+  prep)
+    require_adb
+    if [ -f "$BACKUP_FILE" ] && [ "$AUTO_RESTORE" -eq 1 ] && boot_changed; then
+      say "[তথ্য] আগের বুটের ব্যাকআপ পাওয়া গেছে; আগের সেটিংস ফিরিয়ে নেওয়া হচ্ছে..."
+      restore_settings_internal || true
+    fi
+    print_status
+    say
+    prep_ready=0
+    if print_prep_warnings; then
+      prep_ready=1
+    fi
+    say
+    apply_profile 0 || exit 1
+    say
+    if [ "$prep_ready" -eq 1 ]; then
+      say "[সম্পন্ন] ফোন আপডেটের প্রস্তুতির জন্য তুলনামূলক নিরাপদ অবস্থায় আছে।"
+      say "কেস খুলে ঠান্ডা জায়গায় আপডেট দিন; ডাউনলোড/প্রস্তুতির সময় './safe_update.sh daemon start' চালান।"
+      say "ডেমন চালু থাকলে আপডেট শেষে রিবুট হওয়ার পর সেটিংস নিজে থেকেই ফিরে আসবে।"
+    else
+      say "পরামর্শ: উপরের সতর্কতাগুলো সমাধান করে তারপর আপডেট শুরু করুন।"
+    fi
+    say "মনে রাখবেন: রিবুট হয়ে ইনস্টল শুরুর সময় কোনো স্ক্রিপ্ট/অ্যাপ চলে না; আগে প্রয়োগ করা settings রিবুটজুড়ে সেভ থাকে।"
+    ;;
+
+  monitor)
+    MON_INTERVAL="${2:-$INTERVAL}"
+    if ! is_uint "$MON_INTERVAL" || [ "$MON_INTERVAL" -lt 1 ]; then
+      say "ত্রুটি: মনিটর ইন্টারভ্যাল ১ বা তার বেশি পূর্ণসংখ্যা হতে হবে।"
+      exit 1
+    fi
+    require_adb
+    say "লাইভ তাপমাত্রা মনিটর চালু (প্রতি ${MON_INTERVAL} সেকেন্ডে চেক; বন্ধ করতে Ctrl+C)।"
+    say "সতর্কতা: $(format_temp "$TEMP_WARN") | ক্রিটিক্যাল (আপডেট থামান/ঠান্ডা করুন): $(format_temp "$TEMP_CRIT")"
+    say
+    trap 'RUNNING=0; [ -n "${SLEEP_PID:-}" ] && kill "$SLEEP_PID" 2>/dev/null' INT TERM
+    RUNNING=1
+    while [ "$RUNNING" -eq 1 ]; do
+      if ! adb_is_online; then
+        say "[$(date '+%H:%M:%S')] ADB সংযোগ বিচ্ছিন্ন (সম্ভবত ফোন রিবুট হয়ে আপডেট ইনস্টল করছে)।"
+        say "ফোন চালু হলে './safe_update.sh restore' চালান, অথবা daemon চালু থাকলে সেটি নিজেই ফিরিয়ে দেবে।"
+        exit 0
+      fi
+      read_battery
+      local_tag="নিরাপদ"
+      if is_uint "$BAT_TEMP_RAW"; then
+        if [ "$BAT_TEMP_RAW" -ge "$TEMP_CRIT" ]; then
+          local_tag="ক্রিটিক্যাল! ডাউনলোড/আপডেট থামিয়ে ফোন ঠান্ডা করুন"
+        elif [ "$BAT_TEMP_RAW" -ge "$TEMP_WARN" ]; then
+          local_tag="সতর্কতা! তাপ বাড়ছে; আপডেট বিরতি দিয়ে ঠান্ডা করুন"
+        fi
+      fi
+      local chg_tag
+      chg_tag="$([ "${BAT_CHARGING:-0}" -eq 1 ] && echo 'চার্জার সংযুক্ত!' || echo 'চার্জার খোলা')"
+      printf '[%s] তাপ: %s | চার্জ: %s%% | %s | %s\n' \
+        "$(date '+%H:%M:%S')" "$(format_temp "$BAT_TEMP_RAW")" "${BAT_LEVEL:-?}" "$chg_tag" "$local_tag"
+      interruptible_sleep "$MON_INTERVAL"
+    done
+    ;;
+
+  guard|watch)
+    if daemon_is_running; then
+      say "ব্যাকগ্রাউন্ড ডেমন আগে থেকেই চলছে (PID $(daemon_pid)); এটিই গার্ডের কাজ করছে।"
+      say "স্ট্যাটাস: ./safe_update.sh daemon status | লগ: ./safe_update.sh daemon logs"
+      exit 0
+    fi
+    require_adb
+    run_loop guard "${2:-$INTERVAL}" 1
+    ;;
+
+
+  daemon|auto)
+    SUB="${2:-start}"
+    DAEMON_INTERVAL="${3:-$INTERVAL}"
+    if [ "$ACTION" = "auto" ]; then
+      SUB="start"
+      DAEMON_INTERVAL="${2:-$INTERVAL}"
+      if [ "$DAEMON_INTERVAL" = "auto" ]; then
+        DAEMON_INTERVAL="$INTERVAL"
+      fi
+    fi
+    case "$SUB" in
+      start)
+        start_daemon "$DAEMON_INTERVAL"
+        ;;
+      run)
+        # শুধু ভেতরের জন্য (start থেকে ডাকা হয়)
+        run_loop daemon "${3:-5}" 0
+        ;;
+      stop)
+        stop_daemon
+        ;;
+      status)
+        dpid="$(daemon_pid)"
+        if [ -n "$dpid" ]; then
+          say "ব্যাকগ্রাউন্ড ডেমন চলছে (PID $dpid)।"
+        else
+          say "ব্যাকগ্রাউন্ড ডেমন বন্ধ।"
+        fi
+        if [ -f "$GUARD_FLAG" ]; then
+          say "নিরাপদ প্রোফাইল সক্রিয়।"
+        else
+          say "নিরাপদ প্রোফাইল নিষ্ক্রিয় (ডেমন আর্মড; আপডেট শনাক্ত হলে প্রয়োগ করবে)।"
+        fi
+        if [ -f "$BACKUP_FILE" ]; then
+          say "ব্যাকআপ: $BACKUP_FILE"
+        fi
+        if [ -f "$LOG_FILE" ]; then
+          say "লগ: $LOG_FILE"
+        fi
+        ;;
+      logs)
+        LINES="${3:-30}"
+        is_uint "$LINES" || LINES=30
+        if [ -f "$LOG_FILE" ]; then
+          tail -n "$LINES" "$LOG_FILE"
+        else
+          say "কোনো লগ ফাইল নেই: $LOG_FILE"
+        fi
+        ;;
+      *)
+        say "অজানা daemon কমান্ড: $SUB (ব্যবহার: daemon start|stop|status|logs [লাইন]|run)"
+        exit 1
+        ;;
+    esac
+    ;;
+
+  restore)
+    require_adb
+    if restore_settings_internal; then
+      exit 0
+    else
+      exit 1
+    fi
+    ;;
+
+  install-autostart)
+    install_autostart "${2:-5}"
+    ;;
+
+  -h|--help|help)
+    cat <<'EOF'
+ব্যবহার: ./safe_update.sh <কমান্ড>
+
+কমান্ডসমূহ:
+  status                     বর্তমান ব্যাটারি, তাপ, স্টোরেজ, সেটিংস, ব্যাকআপ ও ডেমন তথ্য
+  prep                       আপডেটের আগে সেফটি চেক করে 60Hz/কম ব্রাইটনেস/ছোট timeout সেট করুন
+  monitor [সেকেন্ড]          শুধু লাইভ তাপমাত্রা মনিটর (ডিফল্ট: 5)
+  guard [সেকেন্ড]            ফোরগ্রাউন্ডে নিরাপদ প্রোফাইল + মনিটর; রিবুটের পর অটো-রিস্টোর
+  daemon start [সেকেন্ড]     ব্যাকগ্রাউন্ডে অটো-ওয়াচার চালু (আপডেট শনাক্ত হলে নিজে থেকে প্রয়োগ)
+  daemon stop                ব্যাকগ্রাউন্ড ওয়াচার বন্ধ (সেটিংস ফেরাতে restore চালান)
+  daemon status              ডেমন ও গার্ড স্ট্যাটাস
+  daemon logs [লাইন]         শেষ কয়েকটি লগ লাইন দেখুন
+  restore                    আগের ডিসপ্লে/ব্রাইটনেস সেটিংস ফিরিয়ে আনুন
+  install-autostart [সেকেন্ড] Termux:Boot দিয়ে বুটে ডেমন অটো-স্টার্ট সেট করুন
+
+বিশেষ:
+  - `daemon start` চালু থাকলে Software Update অ্যাপ/নোটিফিকেশন সক্রিয় হলে বা
+    `update_is_active` প্যাটার্ন মিললে নিরাপদ প্রোফাইল নিজে থেকেই প্রয়োগ হয়।
+  - ফোন রিবুট হয়ে আপডেট ইনস্টল শেষ হলে (boot_id বদলালে) বুট সম্পূর্ণ হওয়ার পর
+    আগের সেটিংস নিজে থেকেই ফেরানো হয়।
+  - তাপ সীমা: সতর্কতা 35.0°C, ক্রিটিক্যাল 38.0°C (কনফিগে বদলানো যায়)।
+  - রুট ছাড়া OTA ইনস্টলের সময় (রিবুট/recovery) কোনো স্ক্রিপ্ট চলে না; এই সময়টা কভার হয় না।
+EOF
+    ;;
+
+  *)
+    say "অজানা কমান্ড: $ACTION"
+    say "ব্যবহার: $0 [status|prep|monitor [সেকেন্ড]|guard [সেকেন্ড]|daemon start|stop|status|logs|restore|install-autostart]"
+    exit 1
+    ;;
+esac
